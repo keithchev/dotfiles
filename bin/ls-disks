@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""
+Free space per physical local drive, instead of per volume like `df -h`.
+
+  ls-disks
+
+macOS: the APFS volumes in a container share its free space, so each container
+is one row (Macintosh HD and its System/Data/VM/Preboot... volumes collapse into
+"/"). Hidden system containers, disk images and network shares are skipped.
+
+Linux: one row per mounted block device (partition, LVM volume, ...), labelled
+with the physical disk under it. Bind mounts and btrfs subvolumes are deduped;
+loop, tmpfs, overlay and other virtual filesystems are skipped.
+"""
+
+import os
+import platform
+import plistlib
+import re
+import shlex
+import subprocess
+import sys
+
+BAR_WIDTH = 20
+
+
+def run(*args):
+    return subprocess.run(args, capture_output=True, check=True).stdout
+
+
+def df_rows():
+    """(device name without /dev/, size bytes, avail bytes, mount point) per real filesystem."""
+    # No check=True: df exits non-zero if any mount (e.g. a stale share) is unreadable.
+    out = subprocess.run(["df", "-kP"], capture_output=True, text=True).stdout
+    for line in out.splitlines()[1:]:
+        parts = line.split(None, 5)
+        if len(parts) == 6 and parts[0].startswith("/dev/"):
+            src, size, _used, avail, _cap, mnt = parts
+            yield src[5:], int(size) * 1024, int(avail) * 1024, mnt
+
+
+# --- macOS ------------------------------------------------------------------
+
+def whole_disk(dev):
+    m = re.match(r"disk\d+", dev)
+    return m.group() if m else dev
+
+
+def mac_hidden(mnt):
+    return mnt.startswith("/System/Volumes/") or "com.apple.TimeMachine" in mnt
+
+
+def mac_pools():
+    physical = set(plistlib.loads(run("diskutil", "list", "-plist", "physical"))["WholeDisks"])
+    try:
+        containers = plistlib.loads(run("diskutil", "apfs", "list", "-plist")).get("Containers", [])
+    except subprocess.CalledProcessError:
+        containers = []
+    # APFS container (disk3) -> physical disk(s) backing it (disk0).
+    stores = {
+        c["ContainerReference"]: sorted({whole_disk(s["DeviceIdentifier"]) for s in c["PhysicalStores"]})
+        for c in containers
+    }
+
+    pools = {}
+    for dev, size, avail, mnt in df_rows():
+        key = whole_disk(dev)  # APFS container, or the disk itself for HFS+/exFAT/...
+        disks = stores.get(key, [key])
+        if not physical.intersection(disks):
+            continue  # disk image, or an APFS container on one
+        pool = pools.setdefault(key, {"disks": disks, "size": size, "avail": avail, "mounts": []})
+        pool["mounts"].append(mnt)
+
+    for pool in pools.values():
+        visible = [m for m in pool["mounts"] if not mac_hidden(m)]
+        if visible:
+            pool["mount"] = min(visible, key=len)
+            yield pool
+
+
+def mac_describe(disk):
+    try:
+        info = plistlib.loads(run("diskutil", "info", "-plist", disk))
+    except subprocess.CalledProcessError:
+        return ""
+    where = "internal" if info.get("Internal") else "external"
+    bus = info.get("BusProtocol", "")
+    return f"{info.get('MediaName', '').strip()} ({where}{', ' + bus if bus else ''})"
+
+
+# --- Linux ------------------------------------------------------------------
+
+def lsblk_pairs(*args):
+    try:
+        out = run("lsblk", "-nP", *args).decode()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return []
+    return [dict(kv.split("=", 1) for kv in shlex.split(line)) for line in out.splitlines()]
+
+
+def linux_pools():
+    pools = {}
+    for dev, size, avail, mnt in df_rows():
+        if dev.startswith(("loop", "ram", "zram")):
+            continue
+        if dev in pools:  # bind mount or btrfs subvolume of a device we already have
+            pools[dev]["mount"] = min(pools[dev]["mount"], mnt, key=len)
+            continue
+        # -s walks from the device down to the physical disk(s) it sits on.
+        disks = sorted({r["NAME"] for r in lsblk_pairs("-so", "NAME,TYPE", "/dev/" + dev) if r["TYPE"] == "disk"})
+        pools[dev] = {"disks": disks or [dev], "size": size, "avail": avail, "mount": mnt}
+    return pools.values()
+
+
+def linux_describe(disk):
+    rows = lsblk_pairs("-do", "MODEL,TRAN,RM", "/dev/" + disk)
+    if not rows:
+        return ""
+    r = rows[0]
+    bits = [r.get("TRAN", "")] + (["removable"] if r.get("RM") == "1" else [])
+    bits = ", ".join(b for b in bits if b)
+    return f"{r.get('MODEL', '').strip()}{f' ({bits})' if bits else ''}".strip()
+
+
+# --- output -----------------------------------------------------------------
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
+        if n < 1000 or unit == "PB":
+            return f"{n:.0f} {unit}" if n >= 10 or unit == "B" else f"{n:.1f} {unit}"
+        n /= 1000
+
+
+def main():
+    if len(sys.argv) > 1:
+        print(__doc__.strip(), file=sys.stderr)
+        sys.exit(0 if sys.argv[1] in ("-h", "--help") else 1)
+
+    mac = platform.system() == "Darwin"
+    pools = sorted(mac_pools() if mac else linux_pools(), key=lambda p: (p["disks"], p["mount"]))
+    describe = mac_describe if mac else linux_describe
+
+    color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+    paint = lambda s, code: f"\033[{code}m{s}\033[0m" if color else s
+
+    rows, last = [], None
+    for p in pools:
+        drive = "+".join(p["disks"])
+        label = f"{drive}  {describe(p['disks'][0])}".rstrip() if drive != last else ""
+        last = drive
+        used = p["size"] - p["avail"]  # not df's Used: on APFS that's one volume, not the container
+        pct = round(100 * used / p["size"]) if p["size"] else 0
+        rows.append((label, p["mount"], human(p["size"]), human(p["avail"]), pct))
+
+    w_label = max([len("DRIVE")] + [len(r[0]) for r in rows])
+    w_mount = max([len("MOUNT")] + [len(r[1]) for r in rows])
+    print(paint(f"{'DRIVE':<{w_label}}  {'MOUNT':<{w_mount}}  {'SIZE':>7}  {'FREE':>7}  USED", "1"))
+    for label, mount, size, free, pct in rows:
+        code = "31" if pct >= 90 else "33" if pct >= 75 else "32"
+        filled = round(BAR_WIDTH * pct / 100)
+        bar = paint("█" * filled, code) + paint("░" * (BAR_WIDTH - filled), "2")
+        print(f"{label:<{w_label}}  {mount:<{w_mount}}  {size:>7}  {paint(f'{free:>7}', '1')}  {pct:>3}% {bar}")
+
+
+if __name__ == "__main__":
+    main()

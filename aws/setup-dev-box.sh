@@ -109,6 +109,11 @@ if [ ! -d ~/.oh-my-zsh ]; then
   RUNZSH=no CHSH=no KEEP_ZSHRC=yes sh -c \
     "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended
 fi
+# Custom plugins listed in zsh/zshrc.symlink.
+for repo in lukechilds/zsh-nvm esc/conda-zsh-completion; do
+  dest=~/.oh-my-zsh/custom/plugins/${repo#*/}
+  [ -d "$dest" ] || git clone -q --depth 1 "https://github.com/$repo" "$dest"
+done
 
 step "link dotfiles (script/bootstrap)"
 # Replace default rc files with the dotfiles' symlinks.

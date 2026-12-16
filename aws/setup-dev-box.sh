@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Set up a fresh Ubuntu 24.04 (arm64) EC2 instance like our dev box:
 # apt packages, swap + earlyoom, dotfiles (minor-tweaks branch), oh-my-zsh, linuxbrew (eza, gh),
-# nvm + node 26 + pnpm, uv + awscli, Claude Code, and tailscale (not logged in).
+# nvm + node 26 + pnpm, uv + awscli, Claude Code (+ status line), and tailscale (not logged in).
 # Safe to re-run.
 #
 # Usage, from a machine with ssh access to the new box (e.g. after ec2-clone):
@@ -145,5 +145,7 @@ command -v ~/.local/bin/uv >/dev/null || curl -LsSf https://astral.sh/uv/install
 
 step "claude code"
 [ -x ~/.local/bin/claude ] || curl -fsSL https://claude.ai/install.sh | bash
+# Status line: symlinks ~/.claude/statusline-command.sh and sets statusLine in settings.json.
+~/projects/dotfiles/claude/install.sh
 
 step "done"

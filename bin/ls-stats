@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""
+Compact system summary: host, CPU, memory, GPU, disks, battery, top processes.
+
+  ls-stats
+
+CPU usage is sampled over ~0.5s (Linux, from /proc) or ~1s (macOS, via `top`).
+The CPU bar is stacked user/system/iowait/steal and the memory bar used/cache.
+Disks come from `ls-disks` (one row per physical drive/container); partitions
+under 1 GB are hidden unless nearly full. Top processes are grouped by name, so
+"chrome ×23" is the sum of all 23 chrome processes. Stdlib only; no psutil.
+"""
+
+import glob
+import importlib.util
+import os
+import platform
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from importlib.machinery import SourceFileLoader
+
+BAR_WIDTH = 20
+LINUX_SAMPLE = 0.5
+TOP_N = 5
+TOP_NAME_MAX = 22
+
+MAC = platform.system() == "Darwin"
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+NCPU = os.cpu_count() or 1
+
+# ANSI SGR codes.
+RED, GREEN, YELLOW, BLUE, MAGENTA, CYAN = "31", "32", "33", "34", "35", "36"
+BOLD, DIM = "1", "2"
+SECTION = {"cpu": "1;36", "mem": "1;35", "swap": "35", "gpu": "1;32", "disk": "1;34", "batt": "1;33"}
+
+
+def load_ls_disks():
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ls-disks")
+    loader = SourceFileLoader("ls_disks", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ls_disks", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+disks = load_ls_disks()
+
+
+def sh(*args, timeout=5):
+    """stdout of a command, or "" if it is missing, fails or hangs."""
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return r.stdout if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def sysctl(name):
+    return sh("sysctl", "-n", name).strip()
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+# --- formatting --------------------------------------------------------------
+
+def paint(s, code):
+    return f"\033[{code}m{s}\033[0m" if COLOR and code and s else s
+
+
+def level(pct):
+    return RED if pct >= 90 else YELLOW if pct >= 75 else GREEN
+
+
+def bar(segments):
+    """Stacked bar from [(pct, color[, glyph])], plus a dim track for the rest."""
+    out, cells, cum = [], 0, 0.0
+    for pct, code, *glyph in segments:
+        cum += max(pct, 0)
+        end = min(round(BAR_WIDTH * cum / 100), BAR_WIDTH)
+        if end > cells:
+            out.append(paint((glyph or ["█"])[0] * (end - cells), code))
+            cells = end
+    return "".join(out) + paint("░" * (BAR_WIDTH - cells), DIM)
+
+
+def mem_human(n):
+    """Binary units for RAM (16 GB of RAM is 16 GiB, not 17.2 GB)."""
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if n >= 10 or unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def duration(secs):
+    d, rem = divmod(int(secs), 86400)
+    h, rem = divmod(rem, 3600)
+    return f"{d}d {h}h" if d else f"{h}h {rem // 60}m" if h else f"{rem // 60}m"
+
+
+SPARKS = "▁▂▃▄▅▆▇█"
+
+
+def spark(pct):
+    return paint(SPARKS[min(int(pct / 100 * len(SPARKS)), len(SPARKS) - 1)], level(pct))
+
+
+SEP = paint(" · ", DIM)
+
+
+class Row:
+    """One table row. Cells are (text, color) so widths are measured unpainted."""
+
+    def __init__(self, name, section, bar_, pct=None, pct_code=None, free="", total="", detail=""):
+        self.name, self.section, self.bar = name, section, bar_
+        self.pct = "" if pct is None else f"{pct:.0f}%"
+        self.pct_code = pct_code or (level(pct) if pct is not None else "")
+        self.free, self.total, self.detail = free, total, detail
+
+
+def print_table(rows):
+    w_name = max(len(r.name) for r in rows)
+    w_free = max([len("FREE")] + [len(r.free) for r in rows])
+    w_total = max([len("TOTAL")] + [len(r.total) for r in rows])
+    head = f"{'':<{w_name}}  {'USAGE':<{BAR_WIDTH}}  {'%':>4}  {'FREE':>{w_free}}  {'TOTAL':>{w_total}}"
+    print(paint(head, DIM))
+    for r in rows:
+        print("  ".join([
+            paint(f"{r.name:<{w_name}}", SECTION.get(r.section, BOLD)),
+            r.bar,
+            paint(f"{r.pct:>4}", f"1;{r.pct_code}" if r.pct_code else ""),
+            paint(f"{r.free:>{w_free}}", BOLD),
+            paint(f"{r.total:>{w_total}}", DIM),
+            r.detail,
+        ]).rstrip())
+
+
+# --- host --------------------------------------------------------------------
+
+def os_name():
+    if MAC:
+        return f"macOS {sh('sw_vers', '-productVersion').strip()}"
+    m = re.search(r'^PRETTY_NAME="?([^"\n]*)', read("/etc/os-release"), re.M)
+    return m.group(1) if m else f"Linux {platform.release()}"
+
+
+def machine_model():
+    """Hardware model: 'MacBookPro18,3', or the EC2 instance type, or the DMI product."""
+    if MAC:
+        return sysctl("hw.model")
+    product = read("/sys/devices/virtual/dmi/id/product_name").strip()
+    junk = {"", "None", "System Product Name", "To be filled by O.E.M.", "Standard PC (i440FX + PIIX, 1996)"}
+    return "" if product in junk else product
+
+
+def uptime():
+    if MAC:
+        m = re.search(r"sec = (\d+)", sysctl("kern.boottime"))
+        return time.time() - int(m.group(1)) if m else None
+    up = read("/proc/uptime").split()
+    return float(up[0]) if up else None
+
+
+def primary_ip():
+    # connect() on UDP just picks the outgoing interface; nothing is sent.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            return s.getsockname()[0]
+    except OSError:
+        return ""
+
+
+def host_line():
+    user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+    host = socket.gethostname().split(".")[0]
+    up = uptime()
+    parts = [
+        paint(machine_model(), YELLOW),
+        os_name(),
+        paint(platform.machine(), DIM),
+        paint(primary_ip(), CYAN),
+        paint(f"up {duration(up)}", MAGENTA) if up else "",
+    ]
+    who = paint(user, "1;32") + paint("@", DIM) + paint(host, "1;32")
+    print(f"{who}  {SEP.join(p for p in parts if p)}")
+
+
+# --- CPU ---------------------------------------------------------------------
+
+CPU_PARTS = [("usr", GREEN), ("sys", RED), ("io", YELLOW), ("steal", MAGENTA)]
+
+
+def cpu_model():
+    if MAC:
+        name = sysctl("machdep.cpu.brand_string")
+    else:
+        m = re.search(r"^model name\s*:\s*(.*)$", read("/proc/cpuinfo"), re.M)
+        name = m.group(1) if m else ""
+        if not name:  # ARM: /proc/cpuinfo has no model name, lscpu does
+            m = re.search(r"^Model name:\s*(.*)$", sh("lscpu"), re.M)
+            name = m.group(1) if m else platform.processor()
+    name = re.sub(r"\((R|TM|tm)\)|\bCPU\b|\bProcessor\b", "", name)
+    return re.sub(r"\s+", " ", name).strip()
+
+
+def core_desc():
+    if MAC:
+        p, e = sysctl("hw.perflevel0.logicalcpu"), sysctl("hw.perflevel1.logicalcpu")
+        if p and e:
+            return f"{p}P+{e}E"
+    return ""
+
+
+def proc_stat():
+    """Per-CPU jiffy counters from /proc/stat; the first entry is the aggregate."""
+    rows = []
+    for ln in read("/proc/stat").splitlines():
+        if not ln.startswith("cpu"):
+            break
+        v = [int(x) for x in ln.split()[1:9]]
+        v += [0] * (8 - len(v))
+        user, nice, system, idle, iowait, irq, softirq, steal = v
+        total = sum(v)
+        rows.append({"total": total, "busy": total - idle, "usr": user + nice,
+                     "sys": system + irq + softirq, "io": iowait, "steal": steal})
+    return rows
+
+
+def linux_cpu(before, after):
+    """(overall busy %, {usr/sys/io/steal %}, [per-core %]). Busy includes iowait and steal."""
+    def pct(a, b, key):
+        dt = b["total"] - a["total"]
+        return 100 * (b[key] - a[key]) / dt if dt > 0 else 0.0
+
+    parts = {k: pct(before[0], after[0], k) for k, _ in CPU_PARTS}
+    cores = [pct(a, b, "busy") for a, b in zip(before[1:], after[1:])]
+    return pct(before[0], after[0], "busy"), parts, cores
+
+
+def mac_cpu(top_out):
+    # The first sample of `top -l` is meaningless; the last one covers the -s interval.
+    hits = re.findall(r"CPU usage: ([\d.]+)% user, ([\d.]+)% sys, ([\d.]+)% idle", top_out)
+    if not hits:
+        return None, {}, []
+    usr, sys_, idle = map(float, hits[-1])
+    return 100 - idle, {"usr": usr, "sys": sys_}, []
+
+
+def cpu_rows(usage, parts, cores):
+    load = os.getloadavg()
+    load_code = RED if load[0] > NCPU else YELLOW if load[0] > 0.7 * NCPU else ""
+    legend = " ".join(paint(f"{k} {parts[k]:.0f}", code) for k, code in CPU_PARTS
+                      if k in parts and (k in ("usr", "sys") or parts[k] >= 1))
+    loads = paint(" ".join(f"{x:.2f}" for x in load), load_code)
+    detail = SEP.join(x for x in [legend, f"load {loads}", paint(" ".join(filter(None, [core_desc(), cpu_model()])), DIM)] if x)
+
+    if usage is None:
+        yield Row("cpu", "cpu", paint("?" * BAR_WIDTH, DIM), total=f"{NCPU} cpu", detail=detail)
+        return
+    segs = [(parts.get(k, 0), code) for k, code in CPU_PARTS]
+    idle = NCPU * (100 - usage) / 100
+    yield Row("cpu", "cpu", bar(segs), usage, free=f"{idle:.1f} cpu", total=f"{NCPU} cpu", detail=detail)
+
+    # Per-core sparkline under the bar, wrapped at the bar width.
+    for i in range(0, len(cores) if len(cores) > 1 else 0, BAR_WIDTH):
+        chunk = cores[i:i + BAR_WIDTH]
+        sparks = "".join(spark(c) for c in chunk) + " " * (BAR_WIDTH - len(chunk))
+        label = f"cores {i}-{i + len(chunk) - 1}" if len(cores) > BAR_WIDTH else "cores"
+        yield Row("", "cpu", sparks, max(chunk), detail=paint(f"{label} (% is busiest)", DIM))
+
+
+# --- memory ------------------------------------------------------------------
+
+def linux_mem():
+    info = {}
+    for ln in read("/proc/meminfo").splitlines():
+        k, _, v = ln.partition(":")
+        if v.split():
+            info[k] = int(v.split()[0]) * 1024
+    total = info.get("MemTotal", 0)
+    avail = info.get("MemAvailable", info.get("MemFree", 0))
+    cache = info.get("Buffers", 0) + info.get("Cached", 0) + info.get("SReclaimable", 0)
+    swap_total = info.get("SwapTotal", 0)
+    swap_used = swap_total - info.get("SwapFree", 0)
+    pressure = ""
+    m = re.search(r"^some avg10=([\d.]+)", read("/proc/pressure/memory"), re.M)
+    if m and float(m.group(1)) >= 1:
+        pressure = f"stalled {float(m.group(1)):.0f}%"
+    return total, total - avail, cache, swap_used, swap_total, pressure
+
+
+def mac_mem():
+    out = sh("vm_stat")
+    m = re.search(r"page size of (\d+)", out)
+    page = int(m.group(1)) if m else 4096
+    stat = {k.strip(): int(v) * page for k, v in re.findall(r"^([^:\n]+):\s+(\d+)\.?$", out, re.M)}
+    total = int(sysctl("hw.memsize") or 0)
+    # Activity Monitor's "Memory Used" = app memory + wired + compressed.
+    app = stat.get("Anonymous pages", stat.get("Pages active", 0)) - stat.get("Pages purgeable", 0)
+    used = max(app, 0) + stat.get("Pages wired down", 0) + stat.get("Pages occupied by compressor", 0)
+    cache = stat.get("File-backed pages", 0) + stat.get("Pages purgeable", 0)
+
+    swap_used = swap_total = 0
+    units = {"K": 1024, "M": 1024**2, "G": 1024**3}
+    sw = sysctl("vm.swapusage")
+    t = re.search(r"total = ([\d.]+)([KMG])", sw)
+    u = re.search(r"used = ([\d.]+)([KMG])", sw)
+    if t and u:
+        swap_total = float(t.group(1)) * units[t.group(2)]
+        swap_used = float(u.group(1)) * units[u.group(2)]
+
+    pressure = {"2": "pressure WARN", "4": "pressure CRITICAL"}.get(sysctl("kern.memorystatus_vm_pressure_level"), "")
+    return total, used, cache, swap_used, swap_total, pressure
+
+
+def mem_rows():
+    total, used, cache, swap_used, swap_total, pressure = mac_mem() if MAC else linux_mem()
+    if not total:
+        return
+    pct = 100 * used / total
+    cache = min(cache, total - used)
+    detail = [paint(f"used {mem_human(used)}", level(pct)), paint(f"cache {mem_human(cache)}", BLUE)]
+    if not swap_total:
+        detail.append(paint("no swap", DIM))
+    if pressure:
+        detail.append(paint(pressure, "1;31"))
+    yield Row("mem", "mem", bar([(pct, level(pct)), (100 * cache / total, BLUE, "▒")]), pct,
+              free=mem_human(total - used), total=mem_human(total), detail=SEP.join(detail))
+    if swap_total:
+        spct = 100 * swap_used / swap_total
+        yield Row("swap", "swap", bar([(spct, level(spct))]), spct,
+                  free=mem_human(swap_total - swap_used), total=mem_human(swap_total))
+
+
+# --- GPU ---------------------------------------------------------------------
+
+def gpu_rows():
+    if not shutil.which("nvidia-smi"):
+        return
+    out = sh("nvidia-smi", "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+             "--format=csv,noheader,nounits", timeout=3)
+    for row in out.strip().splitlines():
+        try:
+            idx, name, util, mused, mtotal, temp = [x.strip() for x in row.split(",")]
+            util, mused, mtotal = float(util), float(mused) * 1024**2, float(mtotal) * 1024**2
+        except ValueError:
+            continue
+        vpct = 100 * mused / mtotal if mtotal else 0
+        temp_code = RED if temp.isdigit() and int(temp) >= 85 else YELLOW if temp.isdigit() and int(temp) >= 75 else ""
+        detail = SEP.join([paint(f"vram {vpct:.0f}%", level(vpct)), paint(f"{temp}°C", temp_code),
+                           paint(name.replace("NVIDIA ", ""), DIM)])
+        yield Row(f"gpu{idx}", "gpu", bar([(util, level(util))]), util,
+                  free=mem_human(mtotal - mused), total=mem_human(mtotal), detail=detail)
+
+
+# --- disks -------------------------------------------------------------------
+
+def disk_rows():
+    try:
+        pools = sorted(disks.mac_pools() if MAC else disks.linux_pools(), key=lambda p: (p["disks"], p["mount"]))
+        describe = disks.mac_describe if MAC else disks.linux_describe
+    except Exception:  # never let one broken section take down the whole summary
+        return
+    last = None
+    for p in pools:
+        if not p["size"]:
+            continue
+        pct = 100 * (p["size"] - p["avail"]) / p["size"]
+        if p["size"] < 1e9 and pct < 90:
+            continue
+        drive = "+".join(p["disks"])
+        detail = paint(f"{drive}  {describe(p['disks'][0])}".rstrip(), DIM) if drive != last else ""
+        last = drive
+        yield Row(f"disk {p['mount']}", "disk", bar([(pct, level(pct))]), pct,
+                  free=disks.human(p["avail"]), total=disks.human(p["size"]), detail=detail)
+
+
+# --- battery -----------------------------------------------------------------
+
+def battery_rows():
+    left = ""
+    if MAC:
+        m = re.search(r"(\d+)%;\s*([^;]+);\s*(\S+)?", sh("pmset", "-g", "batt"))
+        if not m:
+            return
+        pct, state = int(m.group(1)), m.group(2).strip()
+        if re.match(r"\d+:\d+$", m.group(3) or "") and state in ("discharging", "charging"):
+            left = m.group(3)
+    else:
+        bats = sorted(glob.glob("/sys/class/power_supply/BAT*"))
+        cap = read(f"{bats[0]}/capacity").strip() if bats else ""
+        if not cap.isdigit():
+            return
+        pct, state = int(cap), read(f"{bats[0]}/status").strip().lower()
+    code = RED if pct <= 15 else YELLOW if pct <= 30 else GREEN  # low is bad, unlike the rest
+    detail = paint(state, YELLOW if state == "discharging" else GREEN)
+    yield Row("batt", "batt", bar([(pct, code)]), pct, pct_code=code,
+              free=f"{left} left" if left else "", detail=detail)
+
+
+# --- processes ---------------------------------------------------------------
+
+def linux_procs():
+    """{stat path: (name, cpu ticks, rss bytes)} from /proc."""
+    page = os.sysconf("SC_PAGE_SIZE")
+    procs = {}
+    for path in glob.glob("/proc/[0-9]*/stat"):
+        s = read(path)
+        close = s.rfind(")")
+        if close < 0:
+            continue
+        rest = s[close + 2:].split()
+        try:
+            procs[path] = (s[s.find("(") + 1:close], int(rest[11]) + int(rest[12]), int(rest[21]) * page)
+        except (IndexError, ValueError):
+            continue
+    return procs
+
+
+def linux_top(before, after, elapsed):
+    hz = os.sysconf("SC_CLK_TCK")
+    for key, (name, ticks, rss) in after.items():
+        prev = before.get(key)
+        delta = ticks - prev[1] if prev and prev[0] == name else 0
+        yield name, 100 * delta / hz / elapsed, rss
+
+
+def mac_top():
+    for ln in sh("ps", "-Ao", "pcpu=,rss=,comm=").splitlines():
+        parts = ln.split(None, 2)
+        if len(parts) == 3:
+            try:
+                yield os.path.basename(parts[2]), float(parts[0]), int(parts[1]) * 1024
+            except ValueError:
+                continue
+
+
+def top_table(procs, mem_total):
+    groups = {}
+    for name, cpu, rss in procs:
+        g = groups.setdefault(name, [0, 0.0, 0])
+        g[0] += 1
+        g[1] += cpu
+        g[2] += rss
+    if not groups:
+        return
+
+    by_cpu = [kv for kv in sorted(groups.items(), key=lambda kv: -kv[1][1]) if kv[1][1] >= 0.5][:TOP_N]
+    by_mem = sorted(groups.items(), key=lambda kv: -kv[1][2])[:TOP_N]
+
+    def name_cell(name, count):
+        n = name if len(name) <= TOP_NAME_MAX else name[:TOP_NAME_MAX - 1] + "…"
+        return n, f"×{count}" if count > 1 else ""
+
+    def column(items, value):
+        cells = [(*name_cell(name, c), *value(cpu, rss)) for name, (c, cpu, rss) in items]
+        w_name = max([len(n) for n, *_ in cells] + [7])
+        w_cnt = max([len(x) for _, x, *_ in cells] + [0])
+        w_val = max([len(v) for *_, v, _ in cells] + [3])
+        lines = [f"{paint(f'{n:<{w_name}}', BOLD)} {paint(f'{x:<{w_cnt}}', DIM)} {paint(f'{v:>{w_val}}', code)}"
+                 for n, x, v, code in cells]
+        return lines, w_name + 1 + w_cnt + 1 + w_val
+
+    def cpu_val(cpu, _rss):
+        share = cpu / NCPU  # % of the whole machine
+        return f"{cpu:.0f}%", RED if share >= 50 else YELLOW if share >= 25 else GREEN
+
+    def mem_val(_cpu, rss):
+        share = 100 * rss / mem_total if mem_total else 0
+        return mem_human(rss), RED if share >= 50 else YELLOW if share >= 25 else MAGENTA
+
+    left, w_left = column(by_cpu, cpu_val)
+    right, w_right = column(by_mem, mem_val)
+    if not left:
+        left = [paint(f"{'idle':<{w_left}}", DIM)]
+    print()
+    print(paint(f"{'TOP CPU':<{w_left}}    TOP MEM", DIM))
+    blank = " " * w_left
+    for i in range(max(len(left), len(right))):
+        l = left[i] if i < len(left) else blank
+        r = right[i] if i < len(right) else ""
+        print(f"{l}    {r}".rstrip())
+
+
+# --- main --------------------------------------------------------------------
+
+def main():
+    if len(sys.argv) > 1:
+        print(__doc__.strip(), file=sys.stderr)
+        sys.exit(0 if sys.argv[1] in ("-h", "--help") else 1)
+
+    # Start the CPU sample, print the host line and gather the rest while it runs.
+    t0 = time.monotonic()
+    if MAC:
+        top_proc = subprocess.Popen(["top", "-l", "2", "-n", "0", "-s", "1"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    else:
+        stat0, procs0 = proc_stat(), linux_procs()
+
+    host_line()
+    sys.stdout.flush()
+    rest = [*mem_rows(), *gpu_rows(), *disk_rows(), *battery_rows()]
+
+    if MAC:
+        try:
+            out, _ = top_proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            top_proc.kill()
+            out = ""
+        cpu = mac_cpu(out)
+        procs = list(mac_top())
+    else:
+        remaining = LINUX_SAMPLE - (time.monotonic() - t0)
+        if remaining > 0:
+            time.sleep(remaining)
+        stat1, procs1 = proc_stat(), linux_procs()
+        cpu = linux_cpu(stat0, stat1)
+        procs = list(linux_top(procs0, procs1, time.monotonic() - t0))
+
+    print_table([*cpu_rows(*cpu), *rest])
+    mem_total = (int(sysctl("hw.memsize") or 0) if MAC else
+                 int((re.search(r"MemTotal:\s+(\d+)", read("/proc/meminfo")) or [0, 0])[1]) * 1024)
+    top_table(procs, mem_total)
+
+
+if __name__ == "__main__":
+    main()
